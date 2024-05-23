@@ -59,7 +59,7 @@
 				
 				<option value="file1">github.com/PDOK/azure-storage-usage-exporter/cmd/main.go (0.0%)</option>
 				
-				<option value="file2">github.com/PDOK/azure-storage-usage-exporter/internal/agg/aggregator.go (85.7%)</option>
+				<option value="file2">github.com/PDOK/azure-storage-usage-exporter/internal/agg/aggregator.go (84.3%)</option>
 				
 				<option value="file3">github.com/PDOK/azure-storage-usage-exporter/internal/agg/regroup_wrapper.go (9.1%)</option>
 				
@@ -265,7 +265,8 @@ import (
 )
 
 const (
-        Deleted = "deleted"
+        Deleted        = "deleted"
+        StorageAccount = "storage_account"
 )
 
 type Labels = map[string]string
@@ -293,13 +294,23 @@ type Aggregator struct {
         rules              []AggregationRule
 }
 
-func NewAggregator(duReader du.Reader, labels Labels, rules []AggregationRule) (*Aggregator, error) <span class="cov8" title="1">{
-        if _, exists := labels[Deleted]; exists </span><span class="cov0" title="0">{
-                return nil, errors.New("cannot use deleted as a label")
+func NewAggregator(duReader du.Reader, labelsWithDefaults Labels, rules []AggregationRule) (*Aggregator, error) <span class="cov8" title="1">{
+        if _, exists := labelsWithDefaults[Deleted]; exists </span><span class="cov0" title="0">{
+                return nil, errors.New("cannot use custom label: " + Deleted)
+        }</span>
+        <span class="cov8" title="1">if labelsWithDefaults == nil </span><span class="cov8" title="1">{
+                labelsWithDefaults = Labels{}
+        }</span> else<span class="cov8" title="1"> {
+                labelsWithDefaults = maps.Clone(labelsWithDefaults)
+        }</span>
+        <span class="cov8" title="1">if given, exists := labelsWithDefaults[StorageAccount]; !exists </span><span class="cov8" title="1">{
+                labelsWithDefaults[StorageAccount] = duReader.GetStorageAccountName()
+        }</span> else<span class="cov0" title="0"> if given == "" </span><span class="cov0" title="0">{
+                delete(labelsWithDefaults, StorageAccount)
         }</span>
         <span class="cov8" title="1">return &amp;Aggregator{
                 duReader:           duReader,
-                labelsWithDefaults: labels,
+                labelsWithDefaults: labelsWithDefaults,
                 rules:              rules,
         }, nil</span>
 }
@@ -395,8 +406,9 @@ func (a *Aggregator) applyRulesToAggregate(row du.Row) AggregationGroup <span cl
                 aggregationGroup.Deleted = nilBoolToBool(row.Deleted)
                 return aggregationGroup</span>
         }
+        // default if no rule matches
         <span class="cov8" title="1">return AggregationGroup{
-                Labels:  a.labelsWithDefaults,
+                Labels:  maps.Clone(a.labelsWithDefaults),
                 Deleted: nilBoolToBool(row.Deleted),
         }</span>
 }
@@ -476,6 +488,8 @@ import (
         "errors"
         "fmt"
         "log"
+        "net/url"
+        "regexp"
         "slices"
         "strings"
         "time"
@@ -539,6 +553,22 @@ func (ar *AzureBlobInventoryReportDuReader) TestConnection() error <span class="
         <span class="cov0" title="0">pager := blobClient.NewListBlobsFlatPager(ar.config.BlobInventoryContainer, &amp;azblob.ListBlobsFlatOptions{MaxResults: int32Ptr(1)})
         _, err = pager.NextPage(context.TODO())
         return err</span>
+}
+
+func (ar *AzureBlobInventoryReportDuReader) GetStorageAccountName() string <span class="cov0" title="0">{
+        // github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/internal/shared/ParseConnectionString is unfortunately internal
+        if match := regexp.MustCompile(`AccountName=([^;]+)`).FindStringSubmatch(ar.config.AzureStorageConnectionString); len(match) == 2 </span><span class="cov0" title="0">{
+                return match[1]
+        }</span>
+        <span class="cov0" title="0">if match := regexp.MustCompile(`BlobEndpoint=([^;]+)`).FindStringSubmatch(ar.config.AzureStorageConnectionString); len(match) == 2 </span><span class="cov0" title="0">{
+                if blobEndpoint, err := url.Parse(match[1]); blobEndpoint != nil &amp;&amp; err != nil </span><span class="cov0" title="0">{
+                        if blobEndpoint.Path != "" </span><span class="cov0" title="0">{
+                                return blobEndpoint.Path
+                        }</span>
+                        <span class="cov0" title="0">return regexp.MustCompile(`^[^.]+`).FindString(blobEndpoint.Host)</span>
+                }
+        }
+        <span class="cov0" title="0">return "_unknown"</span>
 }
 
 func (ar *AzureBlobInventoryReportDuReader) Read(previousRunDate time.Time) (time.Time, &lt;-chan Row, &lt;-chan error, error) <span class="cov0" title="0">{
@@ -721,7 +751,7 @@ type Updater struct {
 }
 
 type Config struct {
-        MetricNamespace string `yaml:"metricNamespace" default:"pdok"`
+        MetricNamespace string `yaml:"metricNamespace" default:"azure"`
         MetricSubsystem string `yaml:"metricSubsystem" default:"storage"`
         Limit           int    `yaml:"limit" default:"1000"`
 }
@@ -753,7 +783,7 @@ func NewUpdater(aggregator *agg.Aggregator, config Config) *Updater <span class=
                 lastRunDateMetric: promauto.NewGauge(prometheus.GaugeOpts{
                         Namespace: config.MetricNamespace,
                         Subsystem: config.MetricSubsystem,
-                        Name:      "lastRunDateMetric",
+                        Name:      "last_run_date",
                 }),
         }
 }</span>
