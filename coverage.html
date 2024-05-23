@@ -55,7 +55,17 @@
 			<div id="nav">
 				<select id="files">
 				
-				<option value="file0">github.com/PDOK/azure-storage-usage-exporter/cmd/main.go (0.0%)</option>
+				<option value="file0">github.com/PDOK/azure-storage-usage-exporter/cmd/config.go (0.0%)</option>
+				
+				<option value="file1">github.com/PDOK/azure-storage-usage-exporter/cmd/main.go (0.0%)</option>
+				
+				<option value="file2">github.com/PDOK/azure-storage-usage-exporter/internal/agg/aggregator.go (85.7%)</option>
+				
+				<option value="file3">github.com/PDOK/azure-storage-usage-exporter/internal/agg/regroup_wrapper.go (9.1%)</option>
+				
+				<option value="file4">github.com/PDOK/azure-storage-usage-exporter/internal/du/azure_blob_inventory.go (0.0%)</option>
+				
+				<option value="file5">github.com/PDOK/azure-storage-usage-exporter/internal/metrics/metrics_updater.go (0.0%)</option>
 				
 				</select>
 			</div>
@@ -72,30 +82,717 @@
 		<pre class="file" id="file0" style="display: none">package main
 
 import (
+        "github.com/PDOK/azure-storage-usage-exporter/internal/agg"
+        "github.com/PDOK/azure-storage-usage-exporter/internal/du"
+        "github.com/PDOK/azure-storage-usage-exporter/internal/metrics"
+        "github.com/creasty/defaults"
+)
+
+type Config struct {
+        Azure   *du.AzureBlobInventoryReportConfig `yaml:"azure,omitempty"`
+        Metrics metrics.Config                     `yaml:"metrics,omitempty"`
+        Labels  agg.Labels                         `yaml:"labels"`
+        Rules   []agg.AggregationRule              `yaml:"rules"`
+}
+
+type unmarshalledConfig Config
+
+func (c *Config) UnmarshalYAML(unmarshal func(any) error) error <span class="cov0" title="0">{
+        tmp := new(unmarshalledConfig)
+        if err := defaults.Set(tmp); err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov0" title="0">if err := unmarshal(tmp); err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov0" title="0">*c = Config(*tmp)
+        return nil</span>
+}
+</pre>
+		
+		<pre class="file" id="file1" style="display: none">package main
+
+import (
+        "errors"
         "log"
+        "net/http"
         "os"
+        "time"
+
+        "github.com/PDOK/azure-storage-usage-exporter/internal/du"
+
+        "github.com/google/uuid"
+
+        "github.com/PDOK/azure-storage-usage-exporter/internal/metrics"
+        "github.com/go-co-op/gocron/v2"
+        "github.com/iancoleman/strcase"
+        "github.com/prometheus/client_golang/prometheus/promhttp"
+
+        "github.com/PDOK/azure-storage-usage-exporter/internal/agg"
+
+        "gopkg.in/yaml.v2"
 
         "github.com/urfave/cli/v2"
 )
 
+const (
+        cliOptAzureStorageConnectionString = "azure-storage-connection-string"
+        cliOptBindAddress                  = "bind-address"
+        cliOptConfigFile                   = "config"
+)
+
 var (
-        cliFlags = []cli.Flag{}
+        cliFlags = []cli.Flag{
+                &amp;cli.StringFlag{
+                        Name:    cliOptAzureStorageConnectionString,
+                        Usage:   "Connection string for connecting to the Azure blob storage that holds the inventory (overrides the config file entry)",
+                        EnvVars: []string{strcase.ToScreamingSnake(cliOptAzureStorageConnectionString)},
+                },
+                &amp;cli.StringFlag{
+                        Name:    cliOptBindAddress,
+                        Usage:   "The TCP network address addr that is listened on.",
+                        Value:   ":8080",
+                        EnvVars: []string{strcase.ToScreamingSnake(cliOptBindAddress)},
+                },
+                &amp;cli.StringFlag{
+                        Name:      cliOptConfigFile,
+                        Usage:     "Config file with aggregation labels and rules",
+                        EnvVars:   []string{strcase.ToScreamingSnake(cliOptConfigFile)},
+                        Required:  true,
+                        TakesFile: true,
+                },
+        }
 )
 
 func main() <span class="cov0" title="0">{
         app := cli.NewApp()
-        app.Name = "PDOK Storage Usage Explorer"
+        app.HelpName = "Azure Storage Usage Exporter"
+        app.Name = "azure-storage-usage-exporter"
+        app.Usage = "Aggregates an Azure Blob Inventory Report and export as Prometheus metrics"
         app.Flags = cliFlags
-        app.Action = func(_ *cli.Context) error </span><span class="cov0" title="0">{
-                log.Println("hello world")
-                return nil
-        }</span>
+        app.Action = func(c *cli.Context) error </span><span class="cov0" title="0">{
+                config, err := loadConfig(c)
+                if err != nil </span><span class="cov0" title="0">{
+                        return err
+                }</span>
+                <span class="cov0" title="0">aggregator, err := createAggregator(config)
+                if err != nil </span><span class="cov0" title="0">{
+                        return err
+                }</span>
+                <span class="cov0" title="0">metricsUpdater := metrics.NewUpdater(aggregator, config.Metrics)
+                scheduler, err := gocron.NewScheduler()
+                if err != nil </span><span class="cov0" title="0">{
+                        return err
+                }</span>
+                <span class="cov0" title="0">_, err = scheduler.NewJob(
+                        gocron.DurationJob(time.Hour), // blob inventory reports run daily or weekly, so checking hourly seems frequent enough
+                        gocron.NewTask(metricsUpdater.UpdatePromMetrics),
+                        gocron.WithName("updating metrics"),
+                        gocron.WithSingletonMode(gocron.LimitModeReschedule),
+                        gocron.WithStartAt(gocron.WithStartImmediately()),
+                        gocron.WithEventListeners(
+                                gocron.AfterJobRunsWithError(func(jobID uuid.UUID, jobName string, err error) </span><span class="cov0" title="0">{
+                                        log.Printf("%s (%s) errored: %s", jobName, jobID, err.Error())
+                                }</span>)))
+                <span class="cov0" title="0">if err != nil </span><span class="cov0" title="0">{
+                        return err
+                }</span>
+                <span class="cov0" title="0">scheduler.Start()
+
+                http.Handle("/metrics", promhttp.Handler())
+                server := &amp;http.Server{
+                        Addr:              c.String("bind-address"),
+                        ReadHeaderTimeout: 10 * time.Second,
+                }
+                return server.ListenAndServe()</span>
+        }
 
         <span class="cov0" title="0">err := app.Run(os.Args)
         if err != nil </span><span class="cov0" title="0">{
                 log.Fatal(err)
         }</span>
 }
+
+func createAggregator(config *Config) (*agg.Aggregator, error) <span class="cov0" title="0">{
+        if config.Azure == nil </span><span class="cov0" title="0">{
+                return nil, errors.New("azure config is required")
+        }</span>
+        <span class="cov0" title="0">duReader := du.NewAzureBlobInventoryReportDuReader(*config.Azure)
+        log.Print("testing azure connection")
+        if err := duReader.TestConnection(); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov0" title="0">return agg.NewAggregator(
+                duReader,
+                config.Labels,
+                config.Rules,
+        )</span>
+}
+
+func loadConfig(c *cli.Context) (*Config, error) <span class="cov0" title="0">{
+        config := new(Config)
+        configYaml, err := os.ReadFile(c.String(cliOptConfigFile))
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov0" title="0">if err := yaml.Unmarshal(configYaml, &amp;config); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+
+        <span class="cov0" title="0">azureStorageConnectionStringFromCli := c.String(cliOptAzureStorageConnectionString)
+        if config.Azure != nil &amp;&amp; azureStorageConnectionStringFromCli != "" </span><span class="cov0" title="0">{
+                config.Azure.AzureStorageConnectionString = azureStorageConnectionStringFromCli
+        }</span>
+
+        <span class="cov0" title="0">return config, nil</span>
+}
+</pre>
+		
+		<pre class="file" id="file2" style="display: none">package agg
+
+import (
+        "encoding/json"
+        "errors"
+        "log"
+        "slices"
+        "time"
+
+        "github.com/PDOK/azure-storage-usage-exporter/internal/du"
+
+        _ "github.com/marcboeker/go-duckdb" // duckdb sql driver
+
+        "golang.org/x/exp/maps"
+)
+
+const (
+        Deleted = "deleted"
+)
+
+type Labels = map[string]string
+
+type AggregationRule struct {
+        // The named groups are used as labels
+        Pattern ReGroup `yaml:"pattern"`
+        // A label not found as named group is looked up in this
+        StaticLabels map[string]string `yaml:"labels"`
+}
+
+type AggregationGroup struct {
+        Labels  Labels
+        Deleted bool
+}
+
+type AggregationResult struct {
+        AggregationGroup AggregationGroup
+        StorageUsage     du.StorageUsage
+}
+
+type Aggregator struct {
+        duReader           du.Reader
+        labelsWithDefaults Labels
+        rules              []AggregationRule
+}
+
+func NewAggregator(duReader du.Reader, labels Labels, rules []AggregationRule) (*Aggregator, error) <span class="cov8" title="1">{
+        if _, exists := labels[Deleted]; exists </span><span class="cov0" title="0">{
+                return nil, errors.New("cannot use deleted as a label")
+        }</span>
+        <span class="cov8" title="1">return &amp;Aggregator{
+                duReader:           duReader,
+                labelsWithDefaults: labels,
+                rules:              rules,
+        }, nil</span>
+}
+
+func (a *Aggregator) GetLabelNames() []string <span class="cov0" title="0">{
+        keys := maps.Keys(a.labelsWithDefaults)
+        keys = append(keys, Deleted)
+        return keys
+}</span>
+
+func (a *Aggregator) Aggregate(previousRunDate time.Time) (aggregationResults []AggregationResult, runDate time.Time, err error) <span class="cov8" title="1">{
+        log.Print("starting aggregation")
+        runDate, rowsCh, errCh, err := a.duReader.Read(previousRunDate)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, runDate, err
+        }</span>
+        <span class="cov8" title="1">if !runDate.After(previousRunDate) </span><span class="cov0" title="0">{
+                return nil, runDate, nil
+        }</span>
+
+        <span class="cov8" title="1">intermediateResults := make(map[string]du.StorageUsage)
+        i := 0
+        for rowsCh != nil &amp;&amp; errCh != nil </span><span class="cov8" title="1">{
+                select </span>{
+                case err, ok := &lt;-errCh:<span class="cov8" title="1">
+                        if !ok </span><span class="cov0" title="0">{
+                                errCh = nil
+                                continue</span>
+                        }
+                        <span class="cov8" title="1">if err != nil </span><span class="cov8" title="1">{
+                                return nil, runDate, err
+                        }</span>
+                case row, ok := &lt;-rowsCh:<span class="cov8" title="1">
+                        if !ok </span><span class="cov8" title="1">{
+                                rowsCh = nil
+                                continue</span>
+                        }
+                        <span class="cov8" title="1">aggregationGroup := a.applyRulesToAggregate(row)
+                        intermediateResults[marshalAggregationGroup(aggregationGroup)] += row.Bytes
+                        if i%10000 == 0 </span><span class="cov8" title="1">{
+                                log.Printf("%d disk usage rows processed so far", i)
+                        }</span>
+                        <span class="cov8" title="1">i++</span>
+                }
+        }
+        <span class="cov8" title="1">log.Printf("done aggregating blob inventory, %d du rows processed", i)
+
+        return intermediateResultsToAggregationResults(intermediateResults), runDate, nil</span>
+}
+
+// The key in intermediate results of Aggregator.Aggregate is a JSON representation of AggregationGroup
+// because a map is not a comparable type.
+// Property order in the JSON is predictable/constant.
+func marshalAggregationGroup(aggregationGroup AggregationGroup) string <span class="cov8" title="1">{
+        b, _ := json.Marshal(aggregationGroup)
+        return string(b)
+}</span>
+
+func unmarshalAggregationGroup(aggregationGroupJSON string) AggregationGroup <span class="cov8" title="1">{
+        aggregationGroup := new(AggregationGroup)
+        _ = json.Unmarshal([]byte(aggregationGroupJSON), aggregationGroup)
+        return *aggregationGroup
+}</span>
+
+func intermediateResultsToAggregationResults(intermediateResults map[string]du.StorageUsage) []AggregationResult <span class="cov8" title="1">{
+        aggregationResults := make([]AggregationResult, len(intermediateResults))
+        i := 0
+        for aggregationGroup, storageUsage := range intermediateResults </span><span class="cov8" title="1">{
+                aggregationResults[i] = AggregationResult{
+                        AggregationGroup: unmarshalAggregationGroup(aggregationGroup),
+                        StorageUsage:     storageUsage,
+                }
+                i++
+        }</span>
+
+        // sort by storageUsage desc
+        <span class="cov8" title="1">slices.SortFunc(aggregationResults, func(a, b AggregationResult) int </span><span class="cov8" title="1">{
+                return int(b.StorageUsage - a.StorageUsage)
+        }</span>)
+
+        <span class="cov8" title="1">return aggregationResults</span>
+}
+
+func (a *Aggregator) applyRulesToAggregate(row du.Row) AggregationGroup <span class="cov8" title="1">{
+        for _, aggregationRule := range a.rules </span><span class="cov8" title="1">{
+                labelsFromPattern, err := aggregationRule.Pattern.Groups(row.Dir)
+                if err != nil </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+                <span class="cov8" title="1">aggregationGroup := AggregationGroup{
+                        Labels: a.applyRuleDefaults(labelsFromPattern, aggregationRule),
+                }
+                aggregationGroup.Deleted = nilBoolToBool(row.Deleted)
+                return aggregationGroup</span>
+        }
+        <span class="cov8" title="1">return AggregationGroup{
+                Labels:  a.labelsWithDefaults,
+                Deleted: nilBoolToBool(row.Deleted),
+        }</span>
+}
+
+func (a *Aggregator) applyRuleDefaults(labelsFromPattern Labels, rule AggregationRule) Labels <span class="cov8" title="1">{
+        labels := maps.Clone(a.labelsWithDefaults)
+        for label, defaultVal := range labels </span><span class="cov8" title="1">{
+                labels[label] = defaultStr(
+                        labelsFromPattern[label], // first use a match group
+                        rule.StaticLabels[label], // otherwise use a static label from the rule
+                        defaultVal,               // fall back to the label default
+                )
+        }</span>
+        <span class="cov8" title="1">return labels</span>
+}
+
+func defaultStr(s ...string) string <span class="cov8" title="1">{
+        for i := range s </span><span class="cov8" title="1">{
+                if s[i] != "" </span><span class="cov8" title="1">{
+                        return s[i]
+                }</span>
+        }
+        <span class="cov0" title="0">return ""</span>
+}
+
+func nilBoolToBool(p *bool) bool <span class="cov8" title="1">{
+        if p != nil </span><span class="cov8" title="1">{
+                return *p
+        }</span>
+        <span class="cov0" title="0">return false</span>
+}
+</pre>
+		
+		<pre class="file" id="file3" style="display: none">package agg
+
+import (
+        "github.com/oriser/regroup"
+)
+
+// ReGroup wraps regroup.ReGroup to add YAML marshalling from and to a (regex) string
+type ReGroup struct {
+        *regroup.ReGroup
+        original string
+}
+
+func NewReGroup(original string) ReGroup <span class="cov8" title="1">{
+        return ReGroup{
+                ReGroup:  regroup.MustCompile(original),
+                original: original,
+        }
+}</span>
+
+func (r *ReGroup) UnmarshalYAML(unmarshal func(any) error) error <span class="cov0" title="0">{
+        if err := unmarshal(&amp;r.original); err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov0" title="0">reGroup, err := regroup.Compile(r.original)
+        if err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov0" title="0">r.ReGroup = reGroup
+        return nil</span>
+}
+
+func (r ReGroup) MarshalYAML() (interface{}, error) <span class="cov0" title="0">{
+        if r.ReGroup == nil </span><span class="cov0" title="0">{
+                return "", nil
+        }</span>
+        <span class="cov0" title="0">return r.original, nil</span>
+}
+</pre>
+		
+		<pre class="file" id="file4" style="display: none">package du
+
+import (
+        "context"
+        "errors"
+        "fmt"
+        "log"
+        "slices"
+        "strings"
+        "time"
+
+        "github.com/creasty/defaults"
+
+        "github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+        "github.com/jmoiron/sqlx"
+        "github.com/oriser/regroup"
+        "golang.org/x/exp/maps"
+)
+
+type AzureBlobInventoryReportConfig struct {
+        AzureStorageConnectionString string `yaml:"AzureStorageConnectionString" default:"DefaultEndpointsProtocol=http;BlobEndpoint=http://localhost:10000/devstoreaccount1;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;"`
+        BlobInventoryContainer       string `yaml:"BlobInventoryContainer" default:"blob-inventory"`
+        MaxMemory                    string `yaml:"maxMemory" default:"1GB"`
+        Threads                      int    `yaml:"threads" default:"4"`
+}
+
+type unmarshalledAzureBlobInventoryReportConfig AzureBlobInventoryReportConfig
+
+func (c *AzureBlobInventoryReportConfig) UnmarshalYAML(unmarshal func(any) error) error <span class="cov0" title="0">{
+        tmp := new(unmarshalledAzureBlobInventoryReportConfig)
+        if err := defaults.Set(tmp); err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov0" title="0">if err := unmarshal(tmp); err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov0" title="0">*c = AzureBlobInventoryReportConfig(*tmp)
+        return nil</span>
+}
+
+type AzureBlobInventoryReportDuReader struct {
+        config AzureBlobInventoryReportConfig
+}
+
+type rulesRanByDate = map[time.Time][]string
+
+const (
+        runDatePathFormat  = "2006/01/02/15-04-05"
+        maxSaneCountDuRows = 10000000 // 10 million. if breached, maybe adapt duDepth
+        duDepth            = 4        // aggregate blob usage 4 dirs deep
+)
+
+var (
+        blobInventoryFileRunMatchPattern = regroup.MustCompile(`^(?P&lt;date&gt;\d{4}/\d{2}/\d{2}/\d{2}-\d{2}-\d{2})/(?P&lt;rule&gt;[^/]+)/[^_]+_\d+_\d+.parquet$`)
+)
+
+func NewAzureBlobInventoryReportDuReader(config AzureBlobInventoryReportConfig) *AzureBlobInventoryReportDuReader <span class="cov0" title="0">{
+        return &amp;AzureBlobInventoryReportDuReader{
+                config: config,
+        }
+}</span>
+
+func (ar *AzureBlobInventoryReportDuReader) TestConnection() error <span class="cov0" title="0">{
+        blobClient, err := ar.newBlobClient()
+        if err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov0" title="0">pager := blobClient.NewListBlobsFlatPager(ar.config.BlobInventoryContainer, &amp;azblob.ListBlobsFlatOptions{MaxResults: int32Ptr(1)})
+        _, err = pager.NextPage(context.TODO())
+        return err</span>
+}
+
+func (ar *AzureBlobInventoryReportDuReader) Read(previousRunDate time.Time) (time.Time, &lt;-chan Row, &lt;-chan error, error) <span class="cov0" title="0">{
+        log.Print("finding newest inventory run")
+        rulesRanByDate, err := ar.findRuns()
+        if err != nil </span><span class="cov0" title="0">{
+                return time.Time{}, nil, nil, err
+        }</span>
+        <span class="cov0" title="0">runDate, found := getLastRunDate(rulesRanByDate)
+        if !found </span><span class="cov0" title="0">{
+                err = errors.New("no run date found")
+                return runDate, nil, nil, err
+        }</span>
+        <span class="cov0" title="0">if !runDate.After(previousRunDate) </span><span class="cov0" title="0">{ // no new data
+                err = errors.New("newest run date is not after previous run date")
+                return runDate, nil, nil, err
+        }</span>
+        <span class="cov0" title="0">log.Printf("found newest inventory run: %s", runDate)
+
+        log.Print("setting up duckdb, including azure blob store connection")
+        db, err := sqlx.Connect("duckdb", "")
+        if err != nil </span><span class="cov0" title="0">{
+                return runDate, nil, nil, err
+        }</span>
+        <span class="cov0" title="0">err = ar.initDB(db)
+        if err != nil </span><span class="cov0" title="0">{
+                return runDate, nil, nil, err
+        }</span>
+
+        <span class="cov0" title="0">rowsReceiver := make(chan Row, maxSaneCountDuRows/100)
+        errReceiver := make(chan error)
+        go ar.readRowsFromInventoryReport(runDate, db, rowsReceiver, errReceiver)
+
+        return runDate, rowsReceiver, errReceiver, nil</span>
+}
+
+// readRowsFromInventoryReport coarsely aggregates the inventory reports parquet output with duckdb,
+// grouping all blob names to max duDepth levels deep
+func (ar *AzureBlobInventoryReportDuReader) readRowsFromInventoryReport(runDate time.Time, db *sqlx.DB, rowsCh chan&lt;- Row, errCh chan&lt;- error) <span class="cov0" title="0">{
+        defer close(rowsCh)
+        defer close(errCh)
+
+        // language=sql
+        duQuery := `
+        SELECT array_to_string(string_split(i.Name, '/')[1:-2][1:?], '/') as dir, -- it's ar 1-based index; inclusive boundaries; :-2 strips the filename
+                   i."Deleted" as deleted,
+                   sum(i."Content-Length") as bytes,
+                   count(*) as cnt
+        FROM read_parquet([?]) i
+        GROUP BY dir, deleted
+        ORDER BY bytes DESC
+        LIMIT ? -- sanity limit
+        `
+        parquetWildcardPath := fmt.Sprintf("az://%s/%s/%s/*.parquet", ar.config.BlobInventoryContainer, runDate.Format(runDatePathFormat), "*")
+
+        log.Print("start querying blob inventory (might take a while)")
+        dbRows, err := db.Queryx(duQuery, duDepth, parquetWildcardPath, maxSaneCountDuRows) //nolint:sqlclosecheck // it's closed 5 lines down
+        if err != nil </span><span class="cov0" title="0">{
+                errCh &lt;- err
+                return
+        }</span>
+        <span class="cov0" title="0">defer dbRows.Close()
+        i := 0
+        for dbRows.Next() </span><span class="cov0" title="0">{
+                if i &gt;= maxSaneCountDuRows </span><span class="cov0" title="0">{
+                        errCh &lt;- errors.New("du rows count sanity limit was reached")
+                        return
+                }</span>
+                <span class="cov0" title="0">var duRow Row
+                err = dbRows.StructScan(&amp;duRow)
+                if err != nil </span><span class="cov0" title="0">{
+                        errCh &lt;- err
+                        return
+                }</span>
+                <span class="cov0" title="0">rowsCh &lt;- duRow
+                i++</span>
+        }
+        <span class="cov0" title="0">log.Printf("done querying blob inventory, %d disk usage rows processed", i)</span>
+}
+
+func (ar *AzureBlobInventoryReportDuReader) initDB(db *sqlx.DB) error <span class="cov0" title="0">{
+        // language=sql
+        azInitQuery := `INSTALL azure;
+                                        LOAD azure;
+                                        SET azure_transport_option_type = 'curl'; -- fixes cert issues
+                                        CREATE SECRET az (TYPE AZURE, PROVIDER CONFIG, CONNECTION_STRING '%s');`
+        azInitQuery = fmt.Sprintf(azInitQuery, removeQuotes(ar.config.AzureStorageConnectionString))
+        if _, err := db.Exec(azInitQuery); err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+
+        // language=sql
+        <span class="cov0" title="0">memSetQuery := `SET max_memory = '%s';
+                                        SET threads = %d;`
+        memSetQuery = fmt.Sprintf(memSetQuery, removeQuotes(ar.config.MaxMemory), ar.config.Threads)
+        if _, err := db.Exec(memSetQuery); err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+
+        <span class="cov0" title="0">return nil</span>
+}
+
+func (ar *AzureBlobInventoryReportDuReader) findRuns() (rulesRanByDate, error) <span class="cov0" title="0">{
+        blobClient, err := ar.newBlobClient()
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov0" title="0">pager := blobClient.NewListBlobsFlatPager(ar.config.BlobInventoryContainer, nil)
+        rulesRanByDate := make(map[time.Time][]string)
+        for pager.More() </span><span class="cov0" title="0">{
+                page, err := pager.NextPage(context.TODO())
+                if err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov0" title="0">if page.Segment == nil </span><span class="cov0" title="0">{
+                        break</span>
+                }
+                <span class="cov0" title="0">for _, blob := range page.Segment.BlobItems </span><span class="cov0" title="0">{
+                        g, err := blobInventoryFileRunMatchPattern.Groups(*blob.Name)
+                        if err != nil </span><span class="cov0" title="0">{ // no match
+                                continue</span>
+                        }
+                        <span class="cov0" title="0">runDate, err := time.Parse(runDatePathFormat, g["date"])
+                        if err != nil </span><span class="cov0" title="0">{ // unexpected
+                                return nil, err
+                        }</span>
+                        <span class="cov0" title="0">rulesRanByDate[runDate] = append(rulesRanByDate[runDate], g["rule"])</span>
+                }
+        }
+        <span class="cov0" title="0">return rulesRanByDate, nil</span>
+}
+
+func getLastRunDate(rulesRanByDate rulesRanByDate) (runDate time.Time, ok bool) <span class="cov0" title="0">{
+        dates := maps.Keys(rulesRanByDate)
+        if len(dates) == 0 </span><span class="cov0" title="0">{
+                return
+        }</span>
+        <span class="cov0" title="0">return slices.MaxFunc(dates, func(i, j time.Time) int </span><span class="cov0" title="0">{
+                return i.Compare(j)
+        }</span>), true
+}
+
+func (ar *AzureBlobInventoryReportDuReader) newBlobClient() (*azblob.Client, error) <span class="cov0" title="0">{
+        blobClient, err := azblob.NewClientFromConnectionString(ar.config.AzureStorageConnectionString, nil)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov0" title="0">return blobClient, nil</span>
+}
+
+func int32Ptr(i int32) *int32 <span class="cov0" title="0">{
+        return &amp;i
+}</span>
+
+func removeQuotes(s string) string <span class="cov0" title="0">{
+        return strings.ReplaceAll(s, "'", "")
+}</span>
+</pre>
+		
+		<pre class="file" id="file5" style="display: none">package metrics
+
+import (
+        "log"
+        "strconv"
+        "time"
+
+        "github.com/creasty/defaults"
+
+        "github.com/PDOK/azure-storage-usage-exporter/internal/agg"
+        "github.com/prometheus/client_golang/prometheus"
+        "github.com/prometheus/client_golang/prometheus/promauto"
+)
+
+type Updater struct {
+        config            Config
+        aggregator        *agg.Aggregator
+        storageUsageGauge *prometheus.GaugeVec
+        lastRunDateMetric prometheus.Gauge
+        lastRunDate       time.Time
+}
+
+type Config struct {
+        MetricNamespace string `yaml:"metricNamespace" default:"pdok"`
+        MetricSubsystem string `yaml:"metricSubsystem" default:"storage"`
+        Limit           int    `yaml:"limit" default:"1000"`
+}
+
+type unmarshalledConfig Config
+
+func (c *Config) UnmarshalYAML(unmarshal func(any) error) error <span class="cov0" title="0">{
+        tmp := new(unmarshalledConfig)
+        if err := defaults.Set(tmp); err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov0" title="0">if err := unmarshal(tmp); err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov0" title="0">*c = Config(*tmp)
+        return nil</span>
+}
+
+func NewUpdater(aggregator *agg.Aggregator, config Config) *Updater <span class="cov0" title="0">{
+        return &amp;Updater{
+                config:     config,
+                aggregator: aggregator,
+                // promauto automatically registers with prometheus.DefaultRegisterer
+                storageUsageGauge: promauto.NewGaugeVec(prometheus.GaugeOpts{
+                        Namespace: config.MetricNamespace,
+                        Subsystem: config.MetricSubsystem,
+                        Name:      "usage",
+                }, aggregator.GetLabelNames()),
+                lastRunDateMetric: promauto.NewGauge(prometheus.GaugeOpts{
+                        Namespace: config.MetricNamespace,
+                        Subsystem: config.MetricSubsystem,
+                        Name:      "lastRunDateMetric",
+                }),
+        }
+}</span>
+
+func (ms *Updater) UpdatePromMetrics() error <span class="cov0" title="0">{
+        log.Printf("start updating metrics. previous run was %s", ms.lastRunDate)
+        aggregationResults, lastRunDate, err := ms.aggregator.Aggregate(ms.lastRunDate)
+        if err != nil </span><span class="cov0" title="0">{
+                if !lastRunDate.IsZero() &amp;&amp; lastRunDate.Equal(ms.lastRunDate) </span><span class="cov0" title="0">{
+                        log.Print("no newer blob inventory run found")
+                        return nil
+                }</span>
+                <span class="cov0" title="0">return err</span>
+        }
+
+        <span class="cov0" title="0">log.Print("start setting metrics")
+        ms.lastRunDate = lastRunDate
+        ms.lastRunDateMetric.Set(float64(lastRunDate.UnixNano()) / 1e9)
+        ms.storageUsageGauge.Reset()
+
+        if len(aggregationResults) &gt; ms.config.Limit </span><span class="cov0" title="0">{
+                log.Printf("(metrics count will be limited to %d (of %d)", ms.config.Limit, len(aggregationResults))
+        }</span>
+        <span class="cov0" title="0">for i, aggregationResult := range aggregationResults </span><span class="cov0" title="0">{
+                if i &gt;= ms.config.Limit </span><span class="cov0" title="0">{
+                        break</span>
+                }
+                <span class="cov0" title="0">ms.storageUsageGauge.With(aggregationGroupToLabels(aggregationResult.AggregationGroup)).Set(float64(aggregationResult.StorageUsage))</span>
+        }
+        <span class="cov0" title="0">log.Printf("done updating metrics for run %s", ms.lastRunDate)
+
+        return nil</span>
+}
+
+func aggregationGroupToLabels(aggregationGroup agg.AggregationGroup) prometheus.Labels <span class="cov0" title="0">{
+        labels := aggregationGroup.Labels
+        labels[agg.Deleted] = strconv.FormatBool(aggregationGroup.Deleted)
+        return labels
+}</span>
 </pre>
 		
 		</div>
