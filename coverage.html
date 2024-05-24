@@ -59,7 +59,7 @@
 				
 				<option value="file1">github.com/PDOK/azure-storage-usage-exporter/cmd/main.go (0.0%)</option>
 				
-				<option value="file2">github.com/PDOK/azure-storage-usage-exporter/internal/agg/aggregator.go (84.3%)</option>
+				<option value="file2">github.com/PDOK/azure-storage-usage-exporter/internal/agg/aggregator.go (83.1%)</option>
 				
 				<option value="file3">github.com/PDOK/azure-storage-usage-exporter/internal/agg/regroup_wrapper.go (9.1%)</option>
 				
@@ -319,6 +319,10 @@ func (a *Aggregator) GetLabelNames() []string <span class="cov0" title="0">{
         keys := maps.Keys(a.labelsWithDefaults)
         keys = append(keys, Deleted)
         return keys
+}</span>
+
+func (a *Aggregator) GetStorageAccountName() string <span class="cov0" title="0">{
+        return a.labelsWithDefaults[StorageAccount]
 }</span>
 
 func (a *Aggregator) Aggregate(previousRunDate time.Time) (aggregationResults []AggregationResult, runDate time.Time, err error) <span class="cov8" title="1">{
@@ -771,22 +775,30 @@ func (c *Config) UnmarshalYAML(unmarshal func(any) error) error <span class="cov
 }
 
 func NewUpdater(aggregator *agg.Aggregator, config Config) *Updater <span class="cov0" title="0">{
+        // promauto automatically registers with prometheus.DefaultRegisterer
+        storageUsageGauge := promauto.NewGaugeVec(prometheus.GaugeOpts{
+                Namespace: config.MetricNamespace,
+                Subsystem: config.MetricSubsystem,
+                Name:      "usage",
+        }, aggregator.GetLabelNames())
+        lastRunDateMetricLabels := prometheus.Labels{}
+        storageAccountName := aggregator.GetStorageAccountName()
+        if storageAccountName != "" </span><span class="cov0" title="0">{
+                lastRunDateMetricLabels[agg.StorageAccount] = storageAccountName
+        }</span>
+        <span class="cov0" title="0">lastRunDateMetric := promauto.NewGauge(prometheus.GaugeOpts{
+                Namespace:   config.MetricNamespace,
+                Subsystem:   config.MetricSubsystem,
+                Name:        "last_run_date",
+                ConstLabels: lastRunDateMetricLabels,
+        })
         return &amp;Updater{
-                config:     config,
-                aggregator: aggregator,
-                // promauto automatically registers with prometheus.DefaultRegisterer
-                storageUsageGauge: promauto.NewGaugeVec(prometheus.GaugeOpts{
-                        Namespace: config.MetricNamespace,
-                        Subsystem: config.MetricSubsystem,
-                        Name:      "usage",
-                }, aggregator.GetLabelNames()),
-                lastRunDateMetric: promauto.NewGauge(prometheus.GaugeOpts{
-                        Namespace: config.MetricNamespace,
-                        Subsystem: config.MetricSubsystem,
-                        Name:      "last_run_date",
-                }),
-        }
-}</span>
+                config:            config,
+                aggregator:        aggregator,
+                storageUsageGauge: storageUsageGauge,
+                lastRunDateMetric: lastRunDateMetric,
+        }</span>
+}
 
 func (ms *Updater) UpdatePromMetrics() error <span class="cov0" title="0">{
         log.Printf("start updating metrics. previous run was %s", ms.lastRunDate)
